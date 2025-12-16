@@ -147,27 +147,39 @@ app.post('/login', async (req, res) => {
     }
 });
 
-let clients = {};
+let clients = {}; // username -> [socketId1, socketId2, ...]
 
 io.on("connection", (socket) => {
     console.log('🟢 New client connected', socket.id);
     let username = null;
 
-    socket.on("connect-user", (data) => {
-        username = data.username;
+    socket.on("connect-user", ({ username: u }) => {
+        username = u;
+
         if (!clients[username]) {
             clients[username] = [];
         }
-        clients[username].push(socket.id);
-        console.log(`✅ ${username} connected with socket ID ${socket.id}`);
-        console.log("Current clients:", clients);
-        socket.emit("connect-response", { success: true, username });
+        if (!clients[username].includes(socket.id)) {
+            clients[username].push(socket.id);
+        }
+
+        console.log(`[WebRTC SERVER] SUCCESS: connect-user received. Username: ${username}, SocketID: ${socket.id}`);
+        
         broadcastUserList();
     });
 
+
     socket.on("message", async (data) => {
+        // ... (existing message logic) ...
+        const { sender, recipient, message } = data;
+
+        /* ---------- Spam check ---------- */
         try {
-            const response = await axios.post('https://chat-x-2-3-1.onrender.com/predict', { message: data.message });
+            const response = await axios.post(
+                'https://chat-x-2-3-1.onrender.com/predict',
+                { message }
+            );
+
             if (response.data.prediction === 'spam') {
                 socket.emit("error", "Message detected as spam or abuse and was blocked.");
                 return;
@@ -176,70 +188,171 @@ io.on("connection", (socket) => {
             console.error("Spam detection API error:", err);
         }
 
+        /* ---------- Sentiment ---------- */
         const timestamp = new Date();
-        const result = sentiment.analyze(data.message);
+        const result = sentiment.analyze(message);
+
         let mood = "neutral";
         if (result.score > 2) mood = "happy";
         else if (result.score < -2) mood = "sad";
         else if (result.score < 0) mood = "angry";
 
         const payload = {
-            sender: data.sender,
-            recipient: data.recipient,
-            message: data.message,
+            sender,
+            recipient,
+            message,
             timestamp: timestamp.toLocaleString(),
-            mood: mood
+            mood
         };
 
+        /* ---------- Save to MongoDB ---------- */
         try {
+            // sender side
             await User.updateOne(
-                { username: data.sender, "messages.with": data.recipient },
-                { $addToSet: { contacts: data.recipient }, $push: { "messages.$.chat": { sender: data.sender, message: data.message, timestamp } } }
+                { username: sender, "messages.with": recipient },
+                {
+                    $addToSet: { contacts: recipient },
+                    $push: { "messages.$.chat": { sender, message, timestamp } }
+                }
             );
+
             await User.updateOne(
-                { username: data.sender, "messages.with": { $ne: data.recipient } },
-                { $addToSet: { contacts: data.recipient }, $push: { messages: { with: data.recipient, chat: [{ sender: data.sender, message: data.message, timestamp }] } } }
+                { username: sender, "messages.with": { $ne: recipient } },
+                {
+                    $addToSet: { contacts: recipient },
+                    $push: {
+                        messages: {
+                            with: recipient,
+                            chat: [{ sender, message, timestamp }]
+                        }
+                    }
+                }
             );
+
+            // recipient side
             await User.updateOne(
-                { username: data.recipient, "messages.with": data.sender },
-                { $addToSet: { contacts: data.sender }, $push: { "messages.$.chat": { sender: data.sender, message: data.message, timestamp } } }
+                { username: recipient, "messages.with": sender },
+                {
+                    $addToSet: { contacts: sender },
+                    $push: { "messages.$.chat": { sender, message, timestamp } }
+                }
             );
+
             await User.updateOne(
-                { username: data.recipient, "messages.with": { $ne: data.sender } },
-                { $addToSet: { contacts: data.sender }, $push: { messages: { with: data.sender, chat: [{ sender: data.sender, message: data.message, timestamp }] } } }
+                { username: recipient, "messages.with": { $ne: sender } },
+                {
+                    $addToSet: { contacts: sender },
+                    $push: {
+                        messages: {
+                            with: sender,
+                            chat: [{ sender, message, timestamp }]
+                        }
+                    }
+                }
             );
         } catch (err) {
             console.error("❌ MongoDB chat save error:", err);
         }
 
-        const recipientSocketIds = clients[data.recipient];
-        if (recipientSocketIds) {
-            recipientSocketIds.forEach(socketId => {
+        /* ---------- Emit to recipient (SINGLE socket) ---------- */
+        const recipientSockets = clients[recipient];
+        if (recipientSockets && recipientSockets.length > 0) {
+            recipientSockets.forEach(socketId => {
                 io.to(socketId).emit("message", payload);
             });
-        }
-    });
+        }    });
 
-    socket.on("typing", (data) => {
-        const recipientSocketIds = clients[data.recipient];
-        if (recipientSocketIds) {
-            recipientSocketIds.forEach(socketId => {
-                io.to(socketId).emit("typing", { sender: data.sender });
+
+    socket.on("typing", ({ sender, recipient }) => {
+        const recipientSockets = clients[recipient];
+        if (recipientSockets && recipientSockets.length > 0) {
+            recipientSockets.forEach(socketId => {
+                io.to(socketId).emit("typing", { sender });
             });
         }
     });
 
-    socket.on("join-room", ({ room }) => {
+
+    socket.on("join-room", ({ room, initiator }) => {
+        console.log(`[WebRTC SERVER] SUCCESS: join-room received. Room: ${room}, SocketID: ${socket.id}`);
+        
         socket.join(room);
-        const roomSize = io.sockets.adapter.rooms.get(room)?.size || 0;
-        if (roomSize > 1) {
-            socket.to(room).emit("peer-joined", { peerId: socket.id, initiator: true });
-        }
+        
+        const clientsInRoom = io.sockets.adapter.rooms.get(room);
+        const numClients = clientsInRoom ? clientsInRoom.size : 0;
+        
+        // Always notify others in the room
+        socket.to(room).emit("peer-joined", { peerId: socket.id, initiator });
+        console.log(`[WebRTC SERVER] SUCCESS: peer-joined emitted. Room: ${room}, Target: OTHER peers`);
+        
+        // Notify the user who just joined
+        socket.emit("room-joined", { room, numClients });
+        console.log(`[WebRTC SERVER] SUCCESS: room-joined emitted. Room: ${room}, Target: ${socket.id}`);
     });
 
     socket.on("signal", ({ signal, room }) => {
+        const type = signal.type || (signal.candidate ? "candidate" : "unknown");
+        console.log(`[WebRTC SERVER] SUCCESS: signal received. Type: ${type}, Room: ${room}`);
         socket.to(room).emit("signal", { signal });
+        console.log(`[WebRTC SERVER] SUCCESS: signal relayed. Room: ${room}`);
     });
+
+    socket.on("call-offer", ({ to, from, type }) => {
+        console.log(`[WebRTC SERVER] SUCCESS: call-offer received. From: ${from}, To: ${to}`);
+        
+        // Acknowledge receipt to the sender
+        socket.emit("call-offer-ack", { status: "received", recipient: to });
+
+        const recipientSockets = clients[to];
+
+        if (recipientSockets && recipientSockets.length > 0) {
+            recipientSockets.forEach(socketId => {
+                io.to(socketId).emit("call-offer", { from, type });
+                console.log(`[WebRTC SERVER] SUCCESS: call-offer relayed. Target SocketID: ${socketId}`);
+            });
+        } else {
+            console.log(`[WebRTC SERVER] FAIL: call-offer relay failed. Recipient '${to}' not found.`);
+        }
+    });
+
+    socket.on("call-accepted", ({ to }) => {
+        console.log(`✅ call accepted by ${username}, notifying ${to}`);
+
+        const recipientSockets = clients[to];
+        if (recipientSockets && recipientSockets.length > 0) {
+            recipientSockets.forEach(socketId => {
+                io.to(socketId).emit("call-accepted", { from: username });
+            });
+        }
+    });
+
+
+    socket.on("call-rejected", ({ to, reason }) => {
+        console.log(`❌ call rejected by ${username}, reason: ${reason}`);
+
+        const recipientSockets = clients[to];
+        if (recipientSockets && recipientSockets.length > 0) {
+            recipientSockets.forEach(socketId => {
+                io.to(socketId).emit("call-rejected", {
+                    from: username,
+                    reason
+                });
+            });
+        }
+    });
+
+
+    socket.on("call-ended", ({ to }) => {
+        console.log(`📴 call ended by ${username}`);
+
+        const recipientSockets = clients[to];
+        if (recipientSockets && recipientSockets.length > 0) {
+            recipientSockets.forEach(socketId => {
+                io.to(socketId).emit("call-ended", { from: username });
+            });
+        }
+    });
+
 
 
     socket.on("disconnect", () => {
@@ -248,8 +361,7 @@ io.on("connection", (socket) => {
             if (clients[username].length === 0) {
                 delete clients[username];
             }
-            console.log(`🔌 ${username} disconnected`);
-            console.log("Current clients:", clients);
+            console.log(`🔴 ${username} disconnected from socket ${socket.id}`);
             broadcastUserList();
         }
     });
@@ -276,6 +388,10 @@ app.get('/history', async (req, res) => {
     } catch (err) {
         res.status(500).json({ error: "Failed to fetch chat history" });
     }
+});
+
+app.get('/version', (req, res) => {
+    res.json({ version: '2.4.1-debug', message: 'If you see this, the new server.js is running!' });
 });
 
 const PORT = process.env.PORT || 8000;
